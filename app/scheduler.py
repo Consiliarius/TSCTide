@@ -115,8 +115,16 @@ async def daily_ukho_fetch():
         generate_langstone_ukho_7d_feed, generate_langstone_harmonic_180d_feed,
         generate_langstone_ukho_7d_pressure_corrected_feed,
     )
+    from app.season_pause import is_active as is_pause_active
 
     logger.info("Running daily UKHO fetch...")
+
+    # Clear season pauses whose end date has passed (v2.12.0). First, so a
+    # failed UKHO fetch below cannot block it.
+    try:
+        expire_season_pauses()
+    except Exception as e:
+        logger.error(f"Season pause expiry failed: {e}")
 
     events, station_used = await fetch_tidal_events()
     if not events:
@@ -242,6 +250,7 @@ async def daily_ukho_fetch():
                     "trigger": "daily_scheduler",
                     "boat_name": m.get("boat_name", ""),
                     "barometric_applied": m_barometric,
+                    "season_pause_active": is_pause_active(m),
                     "windows_written": store_result.get("written"),
                     "windows_unchanged_deadband": store_result.get("skipped"),
                     "windows_removed_below_threshold": store_result.get("removed"),
@@ -532,6 +541,65 @@ async def daily_ukho_fetch():
     prune_activity_log(system_days=30, mooring_days=7)
 
 
+def expire_season_pauses() -> list[dict]:
+    """
+    Clear every season pause whose end date is before today (local), and
+    purge that mooring's ended windows in the pause range so they do not
+    reappear in the feed once the filter lifts (v2.12.0). Covers all
+    moorings, calendar-enabled or not. Runs at the top of the daily job and
+    at startup. Returns one entry per cleared pause.
+
+    The purge runs first: if the clear then fails, the pause stays and the
+    next run repeats both steps.
+    """
+    from app.database import (
+        get_all_moorings, clear_season_pause, delete_past_events_in_range,
+        log_activity,
+    )
+    from app.season_pause import format_date, parse_pause, today_local, utc_bounds
+
+    today = today_local()
+    now_str = to_utc_str(datetime.now(timezone.utc))
+    cleared = []
+    for m in get_all_moorings():
+        pause = parse_pause(m)
+        if pause is None or pause[1] >= today:
+            continue
+        mid = m["mooring_id"]
+        start, end = pause
+        try:
+            lo, hi = utc_bounds(start, end)
+            purged = delete_past_events_in_range(mid, lo, hi, now_str)
+            if not clear_season_pause(mid, m["season_pause_start"], m["season_pause_end"]):
+                continue  # changed since it was read; leave it to the user
+            entry = {
+                "mooring_id": mid,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "reason": m.get("season_pause_note") or "",
+                "purged_rows": purged,
+            }
+            cleared.append(entry)
+            logger.info(
+                f"Mooring {mid}: season pause {start} to {end} ended; cleared, "
+                f"{purged} past row(s) purged"
+            )
+            log_activity(
+                event_type="season_pause",
+                message=(
+                    f"Season pause {format_date(start)} to {format_date(end)} ended: "
+                    f"dates cleared automatically and the calendar has resumed"
+                ),
+                severity="info",
+                scope="mooring",
+                mooring_id=mid,
+                details=dict(entry, action="cleared_automatically"),
+            )
+        except Exception as e:
+            logger.error(f"Could not clear the season pause for mooring {mid}: {e}")
+    return cleared
+
+
 def _wind_enabled_moorings() -> list[dict]:
     """Calendar-enabled moorings with a usable wind/shallow-water offset."""
     from app.database import get_calendar_enabled_moorings
@@ -587,6 +655,7 @@ def ensure_wind_jobs_scheduled() -> list[dict]:
     """
     from app.database import get_ukho_tide_events, log_activity
     from app.access_calc import compute_access_windows
+    from app.season_pause import date_in_pause, parse_pause
 
     now = datetime.now(timezone.utc)
     events = get_ukho_tide_events(
@@ -606,7 +675,9 @@ def ensure_wind_jobs_scheduled() -> list[dict]:
     )
 
     scheduled = []
+    skipped_paused = 0
     for m in moorings:
+        pause = parse_pause(m)
         draught = m["draught_m"]
         drying = m["drying_height_m"]
         offset = float(m["shallow_extra_depth_m"])
@@ -653,6 +724,12 @@ def ensure_wind_jobs_scheduled() -> list[dict]:
                     break
             if next_hw_ts is None:
                 continue
+            # Season pause (v2.12.0): no wind sample for a high water whose
+            # window the feed hides. The first high water after the pause is
+            # still sampled, even when its grounding falls inside the pause.
+            if date_in_pause(pause, next_hw_ts):
+                skipped_paused += 1
+                continue
 
             job_id = (
                 f"wind_sample_m{m['mooring_id']}_"
@@ -693,7 +770,8 @@ def ensure_wind_jobs_scheduled() -> list[dict]:
                 f"groundings across {len(moorings)} wind-enabled mooring(s)"
             ),
             severity="info",
-            details={"count": len(scheduled), "samples": scheduled[:20]},
+            details={"count": len(scheduled), "samples": scheduled[:20],
+                     "skipped_season_pause": skipped_paused},
         )
     return scheduled
 
@@ -1051,6 +1129,14 @@ async def wind_observation_job(mooring_id: int, next_hw_timestamp: str):
     if not shallow_dir or extra_depth <= 0:
         # Config changed since the job was scheduled; nothing to do.
         return
+    from app.season_pause import hw_in_pause
+    if hw_in_pause(m, next_hw_timestamp):
+        # Season pause (v2.12.0): the feed hides this window, so no OWM call.
+        logger.info(
+            f"Wind observation job: mooring {mooring_id}, next HW "
+            f"{next_hw_timestamp} is in the season pause; skipped"
+        )
+        return
 
     logger.info(
         f"Wind observation job: mooring {mooring_id}, next HW {next_hw_timestamp}"
@@ -1077,6 +1163,8 @@ async def wind_observation_job(mooring_id: int, next_hw_timestamp: str):
     extra_depth = float(m.get("shallow_extra_depth_m") or 0.0)
     if not shallow_dir or extra_depth <= 0:
         return
+    if hw_in_pause(m, next_hw_timestamp):
+        return  # a pause saved during the await
 
     offset_triggered = should_apply_offset(wind["direction_compass"], shallow_dir)
     wind_offset = extra_depth if offset_triggered else 0.0
