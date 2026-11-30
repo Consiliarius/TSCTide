@@ -1261,15 +1261,27 @@ function toggleSeasonPause() {
   document.getElementById('season_pause_end').min = _localIsoDate();
 }
 
+const _PAUSE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// The pause as last loaded from or saved to the server, for the stale-tab
+// check in saveConfig.
+let _loadedPause = { start: '', end: '' };
+
+function _hasPause(m) {
+  return !!(m && _PAUSE_DATE_RE.test(m.season_pause_start || '')
+            && _PAUSE_DATE_RE.test(m.season_pause_end || ''));
+}
+
 // Always sets the switch and all three fields, including blanking them, so a
 // previously loaded mooring's pause cannot carry over onto the next one.
 function setSeasonPause(cfg) {
-  const start = (cfg && cfg.season_pause_start) || '';
-  const end = (cfg && cfg.season_pause_end) || '';
-  document.getElementById('season_pause_enabled').checked = !!(start && end);
+  const on = _hasPause(cfg);
+  const start = on ? cfg.season_pause_start : '';
+  const end = on ? cfg.season_pause_end : '';
+  _loadedPause = { start, end };
+  document.getElementById('season_pause_enabled').checked = on;
   document.getElementById('season_pause_start').value = start;
   document.getElementById('season_pause_end').value = end;
-  document.getElementById('season_pause_note').value = (cfg && cfg.season_pause_note) || '';
+  document.getElementById('season_pause_note').value = on ? (cfg.season_pause_note || '') : '';
   toggleSeasonPause();
 }
 
@@ -1681,6 +1693,18 @@ async function saveConfig() {
     showStatus('cfg-status', 'Enter both pause dates, or turn the off-season pause off.', 'err');
     return;
   }
+  // A tab opened before the pause's automatic clear still holds the old
+  // dates, which the server would reject as already passed. Sent back
+  // unchanged after the end date, they mean "no pause".
+  const pauseEnded = !!cfg.season_pause_end
+    && cfg.season_pause_start === _loadedPause.start
+    && cfg.season_pause_end === _loadedPause.end
+    && cfg.season_pause_end < _localIsoDate();
+  if (pauseEnded) {
+    cfg.season_pause_start = '';
+    cfg.season_pause_end = '';
+    cfg.season_pause_note = '';
+  }
   // v2: track whether we had a PIN cached for this mooring before the save.
   // If not AND the save succeeds without pinnedFetch triggering a verify
   // prompt (i.e. the mooring was new or unclaimed), prompt the user to
@@ -1696,7 +1720,8 @@ async function saveConfig() {
       const msg = (data.detail && (data.detail.message || data.detail)) || 'Save failed';
       throw new Error(msg);
     }
-    showStatus('cfg-status', `Configuration saved for Mooring ${cfg.mooring_id}.`, 'ok');
+    showStatus('cfg-status', `Configuration saved for Mooring ${cfg.mooring_id}.`
+      + (pauseEnded ? ' The off-season pause had ended and has been cleared.' : ''), 'ok');
     // The server may normalise the pause (reason whitespace, or an expired
     // pause sent back unchanged is cleared), so show what was stored.
     setSeasonPause(data);
@@ -1786,7 +1811,12 @@ async function loadConfig() {
   }
   try {
     const res = await fetch('/api/moorings/' + mid);
-    if (res.status === 404) throw new Error('Mooring not found');
+    if (res.status === 404) {
+      // Other fields are kept as a starting point for a new mooring, but a
+      // season pause belongs to the mooring it was set on.
+      setSeasonPause(null);
+      throw new Error('Mooring not found');
+    }
     const data = await res.json();
     // setConfig invokes toggleObsPanel() internally; no need to call it
     // again here - doing so would double-fire the observations and
@@ -3038,7 +3068,7 @@ async function loadMooringConfigs() {
         : `#${m.mooring_id}`;
       const extras = [`${m.drying_height_m.toFixed(2)}m drying`];
       if (m.calendar_enabled) extras.push('calendar feed enabled');
-      if (m.season_pause_start && m.season_pause_end) {
+      if (_hasPause(m)) {
         extras.push(`paused ${_formatPauseDate(m.season_pause_start)} to ${_formatPauseDate(m.season_pause_end)}`);
       }
       const summary = `${nameSegment} · ${extras.join(' · ')}`;
@@ -3069,7 +3099,7 @@ async function loadMooringConfigs() {
           `Tender minimum depth: <b>${(m.tender_min_depth_m ?? 0.3).toFixed(2)}m</b>` +
           `</div>`;
       }
-      if (m.season_pause_start && m.season_pause_end) {
+      if (_hasPause(m)) {
         html += `<div style="font-size:12px;margin-top:6px;color:var(--text-light);">` +
           `Off-season pause: <b>${_formatPauseDate(m.season_pause_start, true)}</b> to ` +
           `<b>${_formatPauseDate(m.season_pause_end, true)}</b>` +
