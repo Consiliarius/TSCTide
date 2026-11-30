@@ -1569,16 +1569,18 @@ def delete_past_events_in_range(mooring_id: int, start_utc: str, end_utc: str,
                                 before_utc: str) -> int:
     """
     Delete a mooring's stored windows whose high water is in [start_utc,
-    end_utc) and before before_utc (v2.12.0 seasonal pause). Used when a
-    pause is cleared or its dates change, so past windows hidden by the pause
-    do not reappear in the feed once the filter lifts. Bounds are to_utc_str
-    strings, compared as strings like the other calendar_events queries.
-    Returns the number of rows deleted.
+    end_utc) and which ended before before_utc (v2.12.0 seasonal pause).
+    Used when a pause is cleared or its dates change, so past windows hidden
+    by the pause do not reappear in the feed once the filter lifts. A window
+    still open at before_utc is kept, so lifting a pause during a window
+    shows it. Rows without an end time fall back to the high water. Bounds
+    are to_utc_str strings, compared as strings like the other
+    calendar_events queries. Returns the number of rows deleted.
     """
     with db_connection() as conn:
         cur = conn.execute(
             "DELETE FROM calendar_events WHERE mooring_id = ? AND hw_timestamp >= ? "
-            "AND hw_timestamp < ? AND hw_timestamp < ?",
+            "AND hw_timestamp < ? AND COALESCE(end_time, hw_timestamp) < ?",
             (mooring_id, start_utc, end_utc, before_utc),
         )
     return cur.rowcount
