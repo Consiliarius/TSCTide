@@ -33,7 +33,7 @@ from app.database import (
     delete_future_events, get_calendar_events, log_activity, get_activity_log,
     get_mooring_pin_hash, set_mooring_pin_hash,
     check_pin_lockout, record_failed_pin_attempt, clear_failed_pin_attempts,
-    get_harmonic_predictions,
+    get_harmonic_predictions, delete_past_events_in_range,
 )
 from app.pin import (
     hash_pin, verify_pin, is_valid_pin_format,
@@ -53,7 +53,11 @@ from app.ical_manager import (
 )
 from app.scheduler import (
     start_scheduler, shutdown_scheduler, ensure_wind_jobs_scheduled,
-    reapply_stored_wind,
+    reapply_stored_wind, expire_season_pauses,
+)
+from app.season_pause import (
+    PAUSE_KEYS, date_in_pause, format_date, hw_in_pause, parse_pause,
+    today_local, utc_bounds, validate as validate_pause,
 )
 
 logging.basicConfig(
@@ -480,6 +484,11 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown."""
     ensure_dirs()
     init_db()
+    # Clear season pauses that ended while the app was down (v2.12.0).
+    try:
+        expire_season_pauses()
+    except Exception as e:
+        logger.warning(f"Season pause expiry at startup failed: {e}")
     load_model_config()  # Loads bundled config and warms the cache via _get_curve_params on first calc
     # Harmonic warm-up synthesises 180 days of predictions (~43k trig
     # evaluations) plus DB writes. Run it on a worker thread so it does not
@@ -588,6 +597,64 @@ async def get_mooring_config(mooring_id: int):
     return _public_mooring(m)
 
 
+def _pause_fields(m: Optional[dict]) -> tuple:
+    if not m:
+        return None, None, ""
+    return (m.get("season_pause_start"), m.get("season_pause_end"),
+            m.get("season_pause_note") or "")
+
+
+def _season_pause_saved(mooring_id: int, old: Optional[dict], new: dict) -> Optional[dict]:
+    """
+    After a Save, purge and log a change to the seasonal pause (v2.12.0).
+    When the dates change or the pause is cleared, past windows in the old
+    range are deleted so they do not reappear once the filter lifts; future
+    ones are kept, so an early lift shows the coming week at once. Pause-only
+    changes do not recompute windows. Returns the logged details, or None
+    when the pause did not change.
+    """
+    before, after = _pause_fields(old), _pause_fields(new)
+    if before == after:
+        return None
+    old_pause, new_pause = parse_pause(old), parse_pause(new)
+
+    purged = 0
+    if old_pause is not None and before[:2] != after[:2]:
+        try:
+            lo, hi = utc_bounds(*old_pause)
+            purged = delete_past_events_in_range(
+                mooring_id, lo, hi, to_utc_str(datetime.now(timezone.utc))
+            )
+        except Exception as e:
+            logger.error(f"Season pause purge failed for mooring #{mooring_id}: {e}")
+
+    if new_pause is None:
+        action = "cleared_by_user"
+        message = "Season pause cleared: the calendar has resumed"
+        if old_pause is not None and old_pause[1] < today_local():
+            message += " (the pause had already ended)"
+    elif old_pause is None:
+        action = "set"
+        message = (f"Season pause set: {format_date(new_pause[0])} to "
+                   f"{format_date(new_pause[1])}")
+    else:
+        action = "changed"
+        message = (f"Season pause changed: {format_date(new_pause[0])} to "
+                   f"{format_date(new_pause[1])}")
+    details = {
+        "action": action,
+        "start": after[0], "end": after[1], "reason": after[2],
+        "previous_start": before[0], "previous_end": before[1],
+        "previous_reason": before[2],
+        "purged_rows": purged,
+    }
+    log_activity(
+        event_type="season_pause", message=message, severity="info",
+        scope="mooring", mooring_id=mooring_id, details=details,
+    )
+    return details
+
+
 @app.post("/api/moorings")
 async def save_mooring_config(request: Request):
     """
@@ -623,7 +690,23 @@ async def save_mooring_config(request: Request):
         )
 
     old = get_mooring(mid)
+
+    # Seasonal pause (v2.12.0): the three keys are a group. When none is sent
+    # the stored pause is kept (save_mooring); when any is sent, all three are
+    # validated together. An expired pause sent back unchanged clears it.
+    if any(k in data for k in PAUSE_KEYS):
+        try:
+            p_start, p_end, p_note = validate_pause(
+                data.get("season_pause_start"), data.get("season_pause_end"),
+                data.get("season_pause_note"), today_local(), parse_pause(old),
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        data = dict(data, season_pause_start=p_start, season_pause_end=p_end,
+                    season_pause_note=p_note)
+
     result = save_mooring(data)
+    _season_pause_saved(mid, old, result)
 
     # A change to any setting that shapes access windows recomputes the stored
     # future windows now (v2.11.1). Before, they kept the old settings until
@@ -1464,6 +1547,11 @@ async def run_wind_check_now(mooring_id: int):
             break
     if not next_hw_ts:
         raise HTTPException(400, "No upcoming high water in stored tide data")
+    if hw_in_pause(m, next_hw_ts):
+        raise HTTPException(
+            409, "The next high water is in this mooring's season pause, so no "
+                 "wind check runs for it"
+        )
 
     await wind_observation_job(mooring_id, next_hw_ts)
 
@@ -1782,6 +1870,15 @@ async def update_mooring_feed(mooring_id: int, request: Request):
     # window is dropped before the stored wind is re-applied below.
     windows = [_strip_client_wind_state(w) for w in windows]
 
+    # Windows the feed will not show because of the season pause (v2.12.0).
+    # They are still stored, as background refresh keeps paused rows current.
+    pause = parse_pause(m)
+    hidden_by_pause = sum(
+        1 for w in windows
+        if w.get("start_time") and w.get("end_time")
+        and _safe_in_pause(pause, w["hw_timestamp"])
+    )
+
     cal = calibrate_drying_height(mooring_id)
     calc_params = {
         "draught_m": params.get("draught_m", m["draught_m"]),
@@ -1867,6 +1964,7 @@ async def update_mooring_feed(mooring_id: int, request: Request):
             "windows_wind_reverted": wind_stats["reverted"],
             "windows_wind_failed": wind_stats["failed"],
             "windows_wind_failed_deleted": wind_stats["deleted"],
+            "windows_hidden_by_pause": hidden_by_pause,
         },
     )
 
@@ -1879,7 +1977,16 @@ async def update_mooring_feed(mooring_id: int, request: Request):
         "removed": store_result.get("removed", 0),
         "failed": wind_stats["failed"],
         "failed_deleted": wind_stats["deleted"],
+        "windows_hidden_by_pause": hidden_by_pause,
     }
+
+
+def _safe_in_pause(pause, hw_timestamp) -> bool:
+    """date_in_pause for client-supplied timestamps; unparseable counts as not hidden."""
+    try:
+        return date_in_pause(pause, str(hw_timestamp))
+    except (ValueError, OverflowError):
+        return False
 
 
 def _strip_client_wind_state(w: dict) -> dict:
