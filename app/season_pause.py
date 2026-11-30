@@ -160,7 +160,12 @@ def normalise_reason(text) -> str:
         ch for ch in str(text)
         if ch.isspace() or unicodedata.category(ch) != "Cc"
     )
-    return " ".join(cleaned.split())
+    cleaned = " ".join(cleaned.split())
+    # Nothing visible (only format characters such as zero-width spaces):
+    # treat as no reason rather than an entry with a blank title.
+    if all(unicodedata.category(ch) in ("Cf", "Zs", "Zl", "Zp") for ch in cleaned):
+        return ""
+    return cleaned
 
 
 def validate(start, end, reason, today: date,
