@@ -846,6 +846,38 @@
         <span style="font-size:13px;font-weight:600;">Enable Calendar Subscription</span>
       </div>
 
+      <!-- Seasonal pause (v2.12.0): hides this mooring's calendar entries
+           between two dates while the boat is out of the water. -->
+      <div class="switch-row">
+        <label class="switch">
+          <input type="checkbox" id="season_pause_enabled" onchange="toggleSeasonPause()">
+          <span class="slider"></span>
+        </label>
+        <span style="font-size:13px;font-weight:600;">Pause for off-season</span>
+        <span style="font-size:11px;color:var(--text-light);">(boat out of the water)</span>
+      </div>
+      <div id="season-pause-config" class="hidden">
+        <div class="row">
+          <div>
+            <label for="season_pause_start">From</label>
+            <input type="date" id="season_pause_start">
+          </div>
+          <div>
+            <label for="season_pause_end">To</label>
+            <input type="date" id="season_pause_end">
+          </div>
+          <div>
+            <label for="season_pause_note">Reason (optional)</label>
+            <input type="text" id="season_pause_note" maxlength="60" placeholder="e.g. Lifted out">
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--text-light);margin:4px 0 10px;">
+          Hides access windows between these dates. Dates clear automatically
+          after the end date. Leave the reason blank for an empty calendar. The
+          reason is visible to anyone with the feed link or the Moorings tab.
+        </div>
+      </div>
+
       <div class="switch-row">
         <label class="switch">
           <input type="checkbox" id="use_observations" onchange="toggleObsPanel()">
@@ -1216,6 +1248,40 @@ function toggleTenderConfig() {
     !document.getElementById('tender_access_enabled').checked);
 }
 
+// Seasonal pause (v2.12.0). The server is authoritative on dates (it uses
+// the UK date); the browser's own local date only sets the picker minimum.
+function _localIsoDate(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function toggleSeasonPause() {
+  const on = document.getElementById('season_pause_enabled').checked;
+  document.getElementById('season-pause-config').classList.toggle('hidden', !on);
+  document.getElementById('season_pause_end').min = _localIsoDate();
+}
+
+// Always sets the switch and all three fields, including blanking them, so a
+// previously loaded mooring's pause cannot carry over onto the next one.
+function setSeasonPause(cfg) {
+  const start = (cfg && cfg.season_pause_start) || '';
+  const end = (cfg && cfg.season_pause_end) || '';
+  document.getElementById('season_pause_enabled').checked = !!(start && end);
+  document.getElementById('season_pause_start').value = start;
+  document.getElementById('season_pause_end').value = end;
+  document.getElementById('season_pause_note').value = (cfg && cfg.season_pause_note) || '';
+  toggleSeasonPause();
+}
+
+// '2026-11-01' -> '1 Nov' (or '1 Nov 2026' with withYear), without Date
+// parsing, which would read the string as UTC midnight.
+function _formatPauseDate(iso, withYear = false) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return '';
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return `${parseInt(m[3], 10)} ${months[parseInt(m[2], 10) - 1]}` + (withYear ? ` ${m[1]}` : '');
+}
+
 // Tender access only makes sense for moorings that dry. Hide the whole
 // section when drying_height_m <= 0 so a deep-water mooring does not see
 // the toggle. If the section gets hidden while the toggle is on, also
@@ -1550,6 +1616,16 @@ function getConfig() {
     transducer_offset_m: num('transducer_offset_m', 0.0),
     sounder_datum: document.getElementById('sounder_datum').value || 'transducer',
     bed_type: document.getElementById('bed_type').value || 'unknown',
+    // v2.12.0 seasonal pause. Always sent; empty strings when the switch is
+    // off, which clears a stored pause.
+    ...(() => {
+      const on = !mooringOptionsHidden && document.getElementById('season_pause_enabled').checked;
+      return {
+        season_pause_start: on ? document.getElementById('season_pause_start').value : '',
+        season_pause_end: on ? document.getElementById('season_pause_end').value : '',
+        season_pause_note: on ? document.getElementById('season_pause_note').value : '',
+      };
+    })(),
   };
 }
 
@@ -1572,6 +1648,7 @@ function setConfig(cfg) {
   document.getElementById('transducer_offset_m').value = cfg.transducer_offset_m ?? 0.0;
   document.getElementById('sounder_datum').value = cfg.sounder_datum || 'keel';
   document.getElementById('bed_type').value = cfg.bed_type || 'unknown';
+  setSeasonPause(cfg);
   toggleTransducerOffset();
   toggleWindConfig();
   toggleTenderConfig();
@@ -1599,6 +1676,11 @@ async function saveConfig() {
     showStatus('cfg-status', 'Mooring ID is required to save configuration.', 'err');
     return;
   }
+  if (document.getElementById('season_pause_enabled').checked
+      && (!cfg.season_pause_start || !cfg.season_pause_end)) {
+    showStatus('cfg-status', 'Enter both pause dates, or turn the off-season pause off.', 'err');
+    return;
+  }
   // v2: track whether we had a PIN cached for this mooring before the save.
   // If not AND the save succeeds without pinnedFetch triggering a verify
   // prompt (i.e. the mooring was new or unclaimed), prompt the user to
@@ -1615,6 +1697,9 @@ async function saveConfig() {
       throw new Error(msg);
     }
     showStatus('cfg-status', `Configuration saved for Mooring ${cfg.mooring_id}.`, 'ok');
+    // The server may normalise the pause (reason whitespace, or an expired
+    // pause sent back unchanged is cleared), so show what was stored.
+    setSeasonPause(data);
     updateFeedUrl(cfg);
     toggleObsPanel();
 
@@ -1754,6 +1839,7 @@ async function deleteMooring() {
     document.getElementById('use_observations').checked = false;
     document.getElementById('tender_access_enabled').checked = false;
     document.getElementById('tender_min_depth_m').value = '0.3';
+    setSeasonPause(null);
     updateMooringOptions();
     toggleWindConfig();
     toggleTenderConfig();
@@ -2028,6 +2114,9 @@ async function updateFeed() {
       notes.push(`${data.failed} wind-adjusted window${data.failed === 1 ? '' : 's'} could not be recomputed`
         + (data.failed_deleted ? ` (${data.failed_deleted} removed` + (kept ? `, ${kept} left as stored)` : ')')
                                : ' (left as stored)'));
+    }
+    if (data.windows_hidden_by_pause) {
+      notes.push(`${data.windows_hidden_by_pause} hidden by season pause`);
     }
     const extra = notes.length ? ` ${notes.join('; ')}.` : '';
     if (data.feed_generated) {
@@ -2949,6 +3038,9 @@ async function loadMooringConfigs() {
         : `#${m.mooring_id}`;
       const extras = [`${m.drying_height_m.toFixed(2)}m drying`];
       if (m.calendar_enabled) extras.push('calendar feed enabled');
+      if (m.season_pause_start && m.season_pause_end) {
+        extras.push(`paused ${_formatPauseDate(m.season_pause_start)} to ${_formatPauseDate(m.season_pause_end)}`);
+      }
       const summary = `${nameSegment} · ${extras.join(' · ')}`;
 
       html += `<div class="panel">` +
@@ -2975,6 +3067,13 @@ async function loadMooringConfigs() {
       if (m.tender_access_enabled) {
         html += `<div style="font-size:12px;margin-top:6px;color:var(--text-light);">` +
           `Tender minimum depth: <b>${(m.tender_min_depth_m ?? 0.3).toFixed(2)}m</b>` +
+          `</div>`;
+      }
+      if (m.season_pause_start && m.season_pause_end) {
+        html += `<div style="font-size:12px;margin-top:6px;color:var(--text-light);">` +
+          `Off-season pause: <b>${_formatPauseDate(m.season_pause_start, true)}</b> to ` +
+          `<b>${_formatPauseDate(m.season_pause_end, true)}</b>` +
+          (m.season_pause_note ? `, reason: <b>${escapeHtml(m.season_pause_note)}</b>` : ', no reason (calendar blank)') +
           `</div>`;
       }
       html += `<div style="margin-top:10px;">` +
