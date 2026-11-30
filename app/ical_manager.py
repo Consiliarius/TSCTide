@@ -17,10 +17,10 @@ import logging
 import math
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from icalendar import Calendar, Event
+from icalendar import Calendar, Event, Timezone, TimezoneDaylight, TimezoneStandard
 from dateutil import parser as dtparse
 import pytz
 
@@ -54,8 +54,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 from app.database import (
     get_calendar_events, upsert_calendar_event, cleanup_superseded_events,
-    get_ukho_tide_events, get_harmonic_predictions,
+    get_ukho_tide_events, get_harmonic_predictions, get_mooring,
 )
+from app.season_pause import date_in_pause, format_date, parse_pause, today_local
 from app.window_display import round_window_conservative
 
 logger = logging.getLogger(__name__)
@@ -285,14 +286,93 @@ def _deduplicate_events(events: list[dict]) -> list[dict]:
     return keep
 
 
+def _vtimezone(tzid: str, around: date) -> Timezone:
+    """
+    VTIMEZONE for tzid covering the clock changes from the year before
+    ``around`` to the year after, built from pytz's transition table. Used
+    only to keep an event-free feed valid (RFC 5545 requires at least one
+    component); events themselves use UTC and all-day dates.
+    """
+    tz = pytz.timezone(tzid)
+    vtz = Timezone()
+    vtz.add("tzid", tzid)
+    times = getattr(tz, "_utc_transition_times", None) or []
+    infos = getattr(tz, "_transition_info", None) or []
+    lo = datetime(around.year - 1, 1, 1)
+    hi = datetime(around.year + 2, 1, 1)
+    added = 0
+    for i, (utc_t, (offset, dst, abbr)) in enumerate(zip(times, infos)):
+        if not (lo <= utc_t < hi) or i == 0:
+            continue
+        prev_offset = infos[i - 1][0]
+        comp = TimezoneDaylight() if dst else TimezoneStandard()
+        # DTSTART is local time as it was before the change.
+        comp.add("dtstart", utc_t + prev_offset)
+        comp.add("tzoffsetfrom", prev_offset)
+        comp.add("tzoffsetto", offset)
+        comp.add("tzname", abbr)
+        vtz.add_component(comp)
+        added += 1
+    if not added:
+        # Fixed-offset zone (or no transitions in range): one STANDARD block.
+        offset = tz.utcoffset(datetime(around.year, 1, 1)) or timedelta(0)
+        comp = TimezoneStandard()
+        comp.add("dtstart", datetime(1970, 1, 1))
+        comp.add("tzoffsetfrom", offset)
+        comp.add("tzoffsetto", offset)
+        vtz.add_component(comp)
+    return vtz
+
+
+def _season_pause_event(m: dict, pause, boat_name: str) -> Event:
+    """
+    The all-day free-time event carrying a season pause reason (v2.12.0).
+    The UID keys on the start date, so editing the end date or reason
+    updates the event in place and editing the start date replaces it.
+    """
+    start, end = pause
+    mooring_id = m["mooring_id"]
+    label = boat_name or f"#{mooring_id}"
+    ev = Event()
+    ev.add("summary", f"\u2693 {label} - {m.get('season_pause_note')}")
+    ev["uid"] = f"season-pause-m{mooring_id:03d}-{start.strftime('%Y%m%d')}@langstone"
+    ev.add("dtstart", start)
+    ev.add("dtend", end + timedelta(days=1))
+    ev.add("description", (
+        f"Calendar updates paused {format_date(start)} to {format_date(end)}. "
+        f"Access windows resume from {format_date(end + timedelta(days=1))}."
+    ))
+    ev.add("dtstamp", datetime.now(timezone.utc))
+    ev.add("transp", "TRANSPARENT")
+    ev.add("status", "CONFIRMED")
+    return ev
+
+
 def generate_feed_for_mooring(mooring_id: int, boat_name: str = "",
                               calibration: dict = None) -> Path:
     """
     Generate/regenerate the .ics feed file for a mooring from stored calendar events.
     Returns the path to the generated file.
+
+    Seasonal pause (v2.12.0): stored windows whose high water's local date is
+    in the mooring's pause range are left out, from the moment the pause is
+    saved until it is cleared (including after the end date, until the 02:00
+    clear). The rows themselves keep updating. A pause reason adds one all-day
+    free-time event, from the start date only. A feed with no events gets a
+    VTIMEZONE so it still has a component.
     """
     ensure_dirs()
+    m = get_mooring(mooring_id)
+    if not boat_name and m:
+        boat_name = m.get("boat_name") or ""
+    pause = parse_pause(m)
     events = get_calendar_events(mooring_id)
+    if pause is not None:
+        visible = [e for e in events if not date_in_pause(pause, e.get("hw_timestamp"))]
+        hidden = len(events) - len(visible)
+        events = visible
+    else:
+        hidden = 0
 
     cal = Calendar()
     cal.add("prodid", f"-//Tidal Access Mooring {mooring_id}//EN")
@@ -318,6 +398,7 @@ def generate_feed_for_mooring(mooring_id: int, boat_name: str = "",
     # any duplication that slips past the DB-level cleanup.
     events = _deduplicate_events(events)
 
+    emitted = 0
     for ev_data in events:
         if not ev_data.get("start_time") or not ev_data.get("end_time"):
             continue
@@ -387,11 +468,23 @@ def generate_feed_for_mooring(mooring_id: int, boat_name: str = "",
         ical_event.add("transp", "TRANSPARENT")
         ical_event.add("status", "CONFIRMED")
         cal.add_component(ical_event)
+        emitted += 1
+
+    today = today_local()
+    if pause is not None and (m.get("season_pause_note") or "") and today >= pause[0]:
+        cal.add_component(_season_pause_event(m, pause, boat_name))
+        emitted += 1
+
+    if emitted == 0:
+        cal.add_component(_vtimezone(DEFAULT_TIMEZONE, today))
 
     feed_path = FEEDS_DIR / f"mooring_{mooring_id:03d}.ics"
     _atomic_write_bytes(feed_path, cal.to_ical())
 
-    logger.info(f"Generated feed for mooring {mooring_id}: {len(events)} events")
+    logger.info(
+        f"Generated feed for mooring {mooring_id}: {emitted} events"
+        + (f", {hidden} hidden by season pause" if hidden else "")
+    )
     return feed_path
 
 
