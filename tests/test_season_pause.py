@@ -162,6 +162,11 @@ def _rows(env, mooring_id=1):
     return env["db"].get_calendar_events(mooring_id)
 
 
+def _ended(r, now_str) -> bool:
+    """The purge rule: a window counts as past once it has ended."""
+    return (r["end_time"] or r["hw_timestamp"]) < now_str
+
+
 # --- 1 to 3: pause rules ------------------------------------------------------
 
 def test_bounds_are_inclusive_local_dates():
@@ -362,7 +367,18 @@ def test_no_reason_means_no_reason_event_and_empty_feed_stays_valid(env):
     cal = _feed()
     assert list(cal.walk("VEVENT")) == []
     assert [c.name for c in cal.subcomponents] == ["VTIMEZONE"]
-    assert str(cal.subcomponents[0].get("tzid")) == "Europe/London"
+    vtz = cal.subcomponents[0]
+    assert str(vtz.get("tzid")) == "Europe/London"
+    blocks = [(c.name, c.decoded("tzoffsetfrom"), c.decoded("tzoffsetto"), c.decoded("dtstart"))
+              for c in vtz.subcomponents]
+    assert {b[0] for b in blocks} == {"STANDARD", "DAYLIGHT"}
+    for name, off_from, off_to, start in blocks:
+        bst, gmt = timedelta(hours=1), timedelta(0)
+        assert (off_from, off_to) == ((gmt, bst) if name == "DAYLIGHT" else (bst, gmt))
+        assert start.tzinfo is None  # local time, as RFC 5545 requires
+        assert start.weekday() == 6 and start.month in (3, 10)
+    years = {b[3].year for b in blocks}
+    assert _today().year in years
 
 
 def test_past_rows_stay_hidden_after_the_end_date_until_cleared(env):
@@ -431,7 +447,9 @@ def test_expiry_clears_purges_and_resumes_the_feed(env):
     yesterday = _today() - timedelta(days=1)
     start = yesterday - timedelta(days=1)
     _set_pause(env, start, yesterday, "Lifted out")
-    in_range = [r for r in _rows(env) if start <= _local(r["hw_timestamp"]) <= yesterday]
+    now_str = to_utc_str(datetime.now(timezone.utc))
+    in_range = [r for r in _rows(env) if start <= _local(r["hw_timestamp"]) <= yesterday
+                and _ended(r, now_str)]
     assert in_range
 
     cleared = expire_season_pauses()
@@ -476,8 +494,8 @@ def test_early_lift_purges_past_rows_and_shows_future_ones(env):
     _set_pause(env, start, end, "Lifted out")
     now_str = to_utc_str(datetime.now(timezone.utc))
     rows = [r for r in _rows(env) if start <= _local(r["hw_timestamp"]) <= end]
-    past = [r for r in rows if r["hw_timestamp"] < now_str]
-    future = [r for r in rows if r["hw_timestamp"] > now_str and r["start_time"] and r["end_time"]]
+    past = [r for r in rows if _ended(r, now_str)]
+    future = [r for r in rows if not _ended(r, now_str) and r["start_time"] and r["end_time"]]
     assert past and future
 
     client, headers = _client(env)
@@ -500,7 +518,7 @@ def test_date_change_purges_past_rows_in_the_old_range(env):
     _set_pause(env, old_start, old_end)
     now_str = to_utc_str(datetime.now(timezone.utc))
     past = [r for r in _rows(env) if old_start <= _local(r["hw_timestamp"]) <= old_end
-            and r["hw_timestamp"] < now_str]
+            and _ended(r, now_str)]
     assert past
 
     client, headers = _client(env)
@@ -572,3 +590,138 @@ def test_update_feed_reports_windows_hidden_by_the_pause(env):
     })
     assert resp.status_code == 200
     assert resp.json()["windows_hidden_by_pause"] == expected
+
+
+# --- Added after review ---------------------------------------------------------
+
+def test_purge_keeps_a_window_that_is_still_open(env):
+    """Lifting a pause during a window keeps that window: rows are purged only
+    once they have ended, not once their high water has passed."""
+    from app.database import delete_past_events_in_range
+    from app.season_pause import utc_bounds
+
+    _save(env)
+    _daily()
+    r = next(r for r in _rows(env) if r["start_time"] and r["end_time"]
+             and r["hw_timestamp"] < r["end_time"])
+    lo, hi = utc_bounds(_local(r["hw_timestamp"]), _local(r["hw_timestamp"]))
+    hw = datetime.fromisoformat(r["hw_timestamp"].replace("Z", "+00:00"))
+    end = datetime.fromisoformat(r["end_time"].replace("Z", "+00:00"))
+    during = to_utc_str(hw + (end - hw) / 2)
+    assert delete_past_events_in_range(1, lo, hi, during) == 0
+    assert r["event_uid"] in {x["event_uid"] for x in _rows(env)}
+    after = to_utc_str(end + timedelta(seconds=1))
+    assert delete_past_events_in_range(1, lo, hi, after) >= 1
+    assert r["event_uid"] not in {x["event_uid"] for x in _rows(env)}
+
+
+def test_startup_clears_an_expired_pause(env, monkeypatch):
+    import app.main as main
+
+    _save(env)
+    _set_pause(env, _today() - timedelta(days=5), _today() - timedelta(days=1))
+    for name in ("start_scheduler", "shutdown_scheduler", "ensure_wind_jobs_scheduled",
+                 "_warm_up_harmonic_predictions"):
+        monkeypatch.setattr(main, name, lambda *a, **k: None)
+
+    async def run():
+        async with main.lifespan(main.app):
+            pass
+
+    asyncio.run(run())
+    assert env["db"].get_mooring(1)["season_pause_start"] is None
+
+
+def test_pause_saved_during_the_owm_await_stops_the_wind_job(env, monkeypatch):
+    import app.scheduler as sched
+    import app.wind as wind
+
+    _save(env)
+    _daily()
+    hw = min(e["timestamp"] for e in env["events"]
+             if e["event_type"] == "HighWater" and e["timestamp"] > to_utc_str(NOW))
+    before = {r["event_uid"]: dict(r) for r in _rows(env)}
+
+    async def wind_then_pause():
+        _set_pause(env, _local(hw), _local(hw))
+        return {"timestamp": to_utc_str(datetime.now(timezone.utc)),
+                "direction_deg": 90.0, "direction_compass": "E", "speed_ms": 10.0}
+
+    monkeypatch.setattr(wind, "fetch_current_wind", wind_then_pause)
+    asyncio.run(sched.wind_observation_job(1, hw))
+    assert env["db"].get_wind_checks(1) == []
+    assert {r["event_uid"]: dict(r) for r in _rows(env)} == before
+
+
+def test_full_row_save_keeps_the_pause(env):
+    """Calibration Apply saves the full mooring row; the pause must survive."""
+    _save(env)
+    start, end = _today() + timedelta(days=1), _today() + timedelta(days=8)
+    _set_pause(env, start, end, "Lifted out")
+    env["db"].save_mooring(dict(env["db"].get_mooring(1), drying_height_m=2.2))
+    m = env["db"].get_mooring(1)
+    assert (m["season_pause_start"], m["season_pause_end"], m["season_pause_note"]) == (
+        start.isoformat(), end.isoformat(), "Lifted out")
+    assert m["drying_height_m"] == 2.2
+
+
+def test_one_pause_key_alone_validates_all_three(env):
+    _save(env)
+    client, headers = _client(env)
+    resp = _post_without_pause_keys(env, client, headers,
+                                    season_pause_start=(_today() + timedelta(days=1)).isoformat())
+    assert resp.status_code == 400
+    assert env["db"].get_mooring(1)["season_pause_start"] is None
+
+
+def test_callers_use_the_uk_date(env, monkeypatch):
+    """At 00:30 BST the UTC date is still yesterday. With today_local one day
+    ahead of the UTC date, validation, expiry and the reason event must all
+    follow today_local, not date.today()."""
+    import app.ical_manager as ical
+    import app.main as main
+    import app.season_pause as sp
+    from app.scheduler import expire_season_pauses
+
+    utc_today = datetime.now(timezone.utc).date()
+    uk_today = utc_today + timedelta(days=1)
+    for mod in (sp, main, ical):
+        monkeypatch.setattr(mod, "today_local", lambda now=None: uk_today)
+
+    _save(env)
+    client, headers = _client(env)
+    # Ending on the UTC date: already passed by the UK date.
+    resp = _post(env, client, headers, season_pause_start=utc_today.isoformat(),
+                 season_pause_end=utc_today.isoformat(), season_pause_note="")
+    assert resp.status_code == 400
+
+    _set_pause(env, utc_today - timedelta(days=2), utc_today)
+    assert [c["mooring_id"] for c in expire_season_pauses()] == [1]
+
+    _set_pause(env, uk_today, uk_today + timedelta(days=5), "Lifted out")
+    assert any(u.startswith("season-pause-") for u in _feed_uids())
+
+
+def test_reason_with_nothing_visible_counts_as_no_reason():
+    from app.season_pause import normalise_reason
+
+    assert normalise_reason("\u200b \u200b") == ""
+    assert normalise_reason(" Lifted\tout\x07 ") == "Lifted out"
+
+
+def test_save_succeeds_when_the_pause_follow_up_fails(env, monkeypatch):
+    import app.main as main
+
+    _save(env)
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(main, "_season_pause_saved", boom)
+    client, headers = _client(env)
+    start = _today() + timedelta(days=1)
+    resp = _post(env, client, headers, season_pause_start=start.isoformat(),
+                 season_pause_end=(start + timedelta(days=3)).isoformat(),
+                 season_pause_note="")
+    assert resp.status_code == 200
+    assert env["db"].get_mooring(1)["season_pause_start"] == start.isoformat()
