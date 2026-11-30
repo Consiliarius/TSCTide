@@ -544,7 +544,7 @@ async def daily_ukho_fetch():
 def expire_season_pauses() -> list[dict]:
     """
     Clear every season pause whose end date is before today (local), and
-    purge that mooring's past windows in the pause range so they do not
+    purge that mooring's ended windows in the pause range so they do not
     reappear in the feed once the filter lifts (v2.12.0). Covers all
     moorings, calendar-enabled or not. Runs at the top of the daily job and
     at startup. Returns one entry per cleared pause.
