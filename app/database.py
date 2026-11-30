@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS moorings (
     transducer_offset_m REAL DEFAULT 0.0,
     sounder_datum TEXT DEFAULT 'keel',
     bed_type TEXT DEFAULT 'unknown',
+    -- v2.12.0 seasonal pause: local dates (YYYY-MM-DD, inclusive) between
+    -- which the feed hides this mooring's windows. Both NULL means no pause.
+    season_pause_start TEXT,
+    season_pause_end TEXT,
+    season_pause_note TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -254,6 +259,15 @@ def init_db():
         conn.execute(
             "ALTER TABLE moorings ADD COLUMN bed_type TEXT DEFAULT 'unknown'"
         )
+    # v2.12.0 seasonal pause.
+    if "season_pause_start" not in mooring_cols:
+        conn.execute("ALTER TABLE moorings ADD COLUMN season_pause_start TEXT")
+    if "season_pause_end" not in mooring_cols:
+        conn.execute("ALTER TABLE moorings ADD COLUMN season_pause_end TEXT")
+    if "season_pause_note" not in mooring_cols:
+        conn.execute(
+            "ALTER TABLE moorings ADD COLUMN season_pause_note TEXT DEFAULT ''"
+        )
 
     # Migrate observations table: add v2.10 echo-sounder columns. New columns
     # are nullable and obs_type defaults to 'binary', so existing afloat/
@@ -412,6 +426,31 @@ def get_ukho_tide_events(start: str, end: str) -> list[dict]:
 
 # --- Moorings ---
 
+def _pause_values(data: dict, existing) -> tuple:
+    """
+    Seasonal pause columns to store (v2.12.0). The three request keys are a
+    group: if none is present (an older browser tab, or a caller that does
+    not know about the pause) the stored values are kept; if any is present,
+    all three are taken from the request. Validation happens in the API
+    layer; here a pause without both dates is stored as no pause, and no
+    pause never keeps a reason.
+    """
+    keys = ("season_pause_start", "season_pause_end", "season_pause_note")
+    if any(k in data for k in keys):
+        start = data.get("season_pause_start") or None
+        end = data.get("season_pause_end") or None
+        note = data.get("season_pause_note") or ""
+    elif existing is not None:
+        start = existing["season_pause_start"]
+        end = existing["season_pause_end"]
+        note = existing["season_pause_note"] or ""
+    else:
+        start, end, note = None, None, ""
+    if not (start and end):
+        return None, None, ""
+    return start, end, note
+
+
 def save_mooring(data: dict) -> dict:
     """Create or update a mooring configuration."""
     now = to_utc_str(datetime.now(timezone.utc))
@@ -419,6 +458,7 @@ def save_mooring(data: dict) -> dict:
         existing = conn.execute(
             "SELECT * FROM moorings WHERE mooring_id = ?", (data["mooring_id"],)
         ).fetchone()
+        pause_start, pause_end, pause_note = _pause_values(data, existing)
 
         if existing:
             conn.execute("""
@@ -428,6 +468,7 @@ def save_mooring(data: dict) -> dict:
                     shallow_direction=?, shallow_extra_depth_m=?, calendar_enabled=?,
                     use_observations=?, tender_access_enabled=?, tender_min_depth_m=?,
                     transducer_offset_m=?, sounder_datum=?, bed_type=?,
+                    season_pause_start=?, season_pause_end=?, season_pause_note=?,
                     updated_at=?
                 WHERE mooring_id=?
             """, (
@@ -447,6 +488,7 @@ def save_mooring(data: dict) -> dict:
                 float(data.get("transducer_offset_m", 0.0) or 0.0),
                 data.get("sounder_datum") or "keel",
                 data.get("bed_type") or "unknown",
+                pause_start, pause_end, pause_note,
                 now,
                 data["mooring_id"]
             ))
@@ -458,8 +500,9 @@ def save_mooring(data: dict) -> dict:
                     shallow_extra_depth_m, calendar_enabled, use_observations,
                     tender_access_enabled, tender_min_depth_m,
                     transducer_offset_m, sounder_datum, bed_type,
+                    season_pause_start, season_pause_end, season_pause_note,
                     created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 data["mooring_id"],
                 data.get("boat_name", ""),
@@ -478,6 +521,7 @@ def save_mooring(data: dict) -> dict:
                 float(data.get("transducer_offset_m", 0.0) or 0.0),
                 data.get("sounder_datum") or "keel",
                 data.get("bed_type") or "unknown",
+                pause_start, pause_end, pause_note,
                 now, now
             ))
     return get_mooring(data["mooring_id"])
@@ -506,6 +550,26 @@ def get_calendar_enabled_moorings() -> list[dict]:
             "SELECT * FROM moorings WHERE calendar_enabled = 1 ORDER BY mooring_id"
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def clear_season_pause(mooring_id: int, expected_start: str = None,
+                       expected_end: str = None) -> bool:
+    """
+    Clear a mooring's seasonal pause dates and reason (v2.12.0). With
+    expected dates given, clears only if those are still the stored dates,
+    so an automatic clear cannot remove a pause the user has just replaced.
+    Returns True when a row changed.
+    """
+    now = to_utc_str(datetime.now(timezone.utc))
+    sql = ("UPDATE moorings SET season_pause_start = NULL, season_pause_end = NULL, "
+           "season_pause_note = '', updated_at = ? WHERE mooring_id = ?")
+    params = [now, mooring_id]
+    if expected_start is not None or expected_end is not None:
+        sql += " AND season_pause_start IS ? AND season_pause_end IS ?"
+        params += [expected_start, expected_end]
+    with db_connection() as conn:
+        cur = conn.execute(sql, params)
+    return cur.rowcount > 0
 
 
 # --- Observations ---
@@ -1499,6 +1563,25 @@ def delete_calendar_event(event_uid: str, mooring_id: int) -> int:
             (event_uid, mooring_id),
         )
         return result.rowcount
+
+
+def delete_past_events_in_range(mooring_id: int, start_utc: str, end_utc: str,
+                                before_utc: str) -> int:
+    """
+    Delete a mooring's stored windows whose high water is in [start_utc,
+    end_utc) and before before_utc (v2.12.0 seasonal pause). Used when a
+    pause is cleared or its dates change, so past windows hidden by the pause
+    do not reappear in the feed once the filter lifts. Bounds are to_utc_str
+    strings, compared as strings like the other calendar_events queries.
+    Returns the number of rows deleted.
+    """
+    with db_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM calendar_events WHERE mooring_id = ? AND hw_timestamp >= ? "
+            "AND hw_timestamp < ? AND hw_timestamp < ?",
+            (mooring_id, start_utc, end_utc, before_utc),
+        )
+    return cur.rowcount
 
 
 def cleanup_old_events(days: int = 14):
