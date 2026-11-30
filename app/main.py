@@ -607,9 +607,10 @@ def _pause_fields(m: Optional[dict]) -> tuple:
 def _season_pause_saved(mooring_id: int, old: Optional[dict], new: dict) -> Optional[dict]:
     """
     After a Save, purge and log a change to the seasonal pause (v2.12.0).
-    When the dates change or the pause is cleared, past windows in the old
-    range are deleted so they do not reappear once the filter lifts; future
-    ones are kept, so an early lift shows the coming week at once. Pause-only
+    When the dates change or the pause is cleared, windows in the old range
+    that have already ended are deleted so they do not reappear once the
+    filter lifts; open and future ones are kept, so an early lift shows the
+    current window and the coming week at once. Pause-only
     changes do not recompute windows. Returns the logged details, or None
     when the pause did not change.
     """
@@ -706,7 +707,11 @@ async def save_mooring_config(request: Request):
                     season_pause_note=p_note)
 
     result = save_mooring(data)
-    _season_pause_saved(mid, old, result)
+    try:
+        _season_pause_saved(mid, old, result)
+    except Exception as e:
+        # The save has committed; a purge or log failure must not fail it.
+        logger.error(f"Season pause follow-up after save failed for #{mid}: {e}")
 
     # A change to any setting that shapes access windows recomputes the stored
     # future windows now (v2.11.1). Before, they kept the old settings until
