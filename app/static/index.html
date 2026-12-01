@@ -598,6 +598,9 @@
     display: flex; flex-wrap: wrap; gap: 16px; justify-content: center;
     font-size: 13px;
   }
+  footer .footer-version {
+    margin-top: 10px; text-align: center; font-size: 12px; opacity: 0.7;
+  }
   @media (max-width: 600px) {
     .conditions-body { grid-template-columns: 1fr; }
     .conditions-col:first-child { border-right: none; border-bottom: 1px solid var(--sand-dark); }
@@ -1163,6 +1166,9 @@
     <a href="https://weather.metoffice.gov.uk/forecast/gcp2cm19" target="_blank" rel="noopener">Met Office (Hayling Island)</a>
     <a href="https://github.com/Consiliarius/TSCTide/issues" target="_blank" rel="noopener">Report an issue with this tool</a>
   </div>
+  <!-- Running container's version, from _version in model_config.json via
+       /api/version (v2.12.0). Stays hidden if the version cannot be read. -->
+  <div class="footer-version hidden" id="app-version"></div>
 </footer>
 
 <!-- PIN modal (v2) -->
@@ -2626,6 +2632,20 @@ document.getElementById('obs_timestamp').value =
       document.getElementById('barometric-section').classList.remove('hidden');
     }
   } catch(e) { /* wind/barometric sections stay hidden */ }
+})();
+
+// Footer version (v2.12.0): what the running container reports, not a
+// value baked into this page, so a cached page still shows the live version.
+(async function showVersion() {
+  try {
+    const res = await fetch('/api/version', { cache: 'no-store' });
+    if (!res.ok) return;
+    const { version } = await res.json();
+    if (!version) return;
+    const el = document.getElementById('app-version');
+    el.textContent = `TSCTide v${version}`;
+    el.classList.remove('hidden');
+  } catch(e) { /* footer version stays hidden */ }
 })();
 
 // Tides tab state. Cached so range/timezone toggles re-render without
