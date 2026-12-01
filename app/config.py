@@ -95,6 +95,28 @@ def load_model_config() -> dict:
         return json.load(f)
 
 
+_app_version: Optional[str] = None
+
+
+def get_app_version() -> str:
+    """
+    Release version of the running app: "_version" in the bundled
+    model_config.json, which is the single place the version is set (bump it
+    in each release). Read once per process, as the file ships in the image
+    and only a rebuild and restart changes it; the value therefore describes
+    the code actually running. Empty string if the file or key is missing
+    or unreadable.
+    """
+    global _app_version
+    if _app_version is None:
+        try:
+            _app_version = str(load_model_config().get("_version") or "")
+        except Exception as e:
+            logger.warning(f"Could not read _version from model_config.json: {e}")
+            _app_version = ""
+    return _app_version
+
+
 # ---------------------------------------------------------------------------
 # Model parameter accessors with lenient JSON-overrides-defaults pattern (v2.5.6)
 # ---------------------------------------------------------------------------

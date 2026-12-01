@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from dateutil import parser as dtparse
 
 from app.config import (
-    ensure_dirs, load_model_config,
+    ensure_dirs, load_model_config, get_app_version,
     FEEDS_DIR, DEFAULT_TIMEZONE, UKHO_STATION_ID, OWM_API_KEY,
     LOCATION_LAT, LOCATION_LON,
     to_utc_str,
@@ -483,6 +483,7 @@ def _finish_recompute(m: dict, cal: dict = None):
 async def lifespan(app: FastAPI):
     """Application startup and shutdown."""
     ensure_dirs()
+    logger.info(f"TSCTide version {get_app_version() or 'unknown'} starting")
     init_db()
     # Clear season pauses that ended while the app was down (v2.12.0).
     try:
@@ -2584,6 +2585,22 @@ async def get_current_wind():
 async def get_mooring_events(mooring_id: int, start: str = None, end: str = None):
     """Get calendar events for a mooring."""
     return get_calendar_events(mooring_id, start, end)
+
+
+# --- Version ---
+
+@app.get("/api/version")
+async def app_version():
+    """
+    Release version of the running container, from "_version" in the bundled
+    model_config.json (null if missing). Shown in the page footer; also the
+    quick check that a deploy took effect. Not cached, so a proxy cannot
+    serve an old version after a rebuild.
+    """
+    return JSONResponse(
+        {"version": get_app_version() or None},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # --- Config Status ---
